@@ -1,0 +1,47 @@
+name: sbm-tools watchdog
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "1 — только проверить и написать, без команд Aeza"
+        default: "1"
+permissions:
+  contents: write
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: wd-state-${{ github.run_id }}
+          restore-keys: wd-state-
+      - name: Проверка и восстановление
+        env:
+          AEZA_API_KEY: ${{ secrets.AEZA_API_KEY }}
+          AEZA_SERVICE_ID: ${{ secrets.AEZA_SERVICE_ID }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHATS: ${{ secrets.TG_CHATS }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || '0' }}
+        run: python3 watchdog.py
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: state.json
+          key: wd-state-${{ github.run_id }}
+      # публичный репозиторий: без активности 60 дней GitHub выключает расписание — раз в неделю отметка
+      - name: Отметка активности (понедельник 00:0x UTC)
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%u%H)" = "100" ] && [ "$(date -u +%M)" -lt 5 ]; then
+            date -u +%F > keepalive.txt
+            git config user.name "sbm-watchdog"; git config user.email "sbm-watchdog@users.noreply.github.com"
+            git add keepalive.txt && git commit -m "keepalive $(date -u +%F)" && git push || true
+          fi
