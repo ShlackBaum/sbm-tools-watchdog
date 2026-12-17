@@ -1,12 +1,8 @@
-"""Сторож сервера sbm-tools (оператор 29.11.2026): Aeza перезагрузила узел, а машина не включилась сама — 11,5 ч простоя.
+"""Проверка сайта за прокси Aeza и восстановление остановленного prod.
 
-Раз в 5 минут (GitHub Actions) проверяет сайт задачника. Сервер не отвечает (нет соединения или таймаут, а не код ошибки) дважды
-с паузой 2 минуты — через API Aeza: «resume» (включить); через 4 минуты всё ещё молчит — «reboot» (force). Каждый шаг — сообщение
-оператору в Telegram. Ответ 5xx — сервер жив, упало приложение: машину не трогаем, только сообщаем.
-Состояние между запусками (когда действовали, когда писали) — state.json через кэш Actions: без повторных действий и спама.
-
-Секреты (только в настройках репозитория): AEZA_API_KEY, AEZA_SERVICE_ID, TG_TOKEN, TG_CHATS (через запятую).
-DRY_RUN=1 — ничего не включать и не перезагружать, только проверить и написать (проверка установки).
+Сайт недоступен, но прокси отвечает — дважды сверяем состояние prod по SSH.
+Не отвечает и сам прокси — действует отдельная ветка управления Aeza.
+Ручная проверка без побочных эффектов. В кэше только время и отметки действий.
 """
 import json
 import os
@@ -17,12 +13,15 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+from prod_control import ProdControl
+
 URL = "https://prahov.ru/tasks/login"
 HOST = "77.73.131.2"
 AEZA = "https://my.aeza.net/api"
 TZ = timezone(timedelta(hours=4))   # Ереван
 STATE = "state.json"
-DRY = os.environ.get("DRY_RUN") == "1"
+DRY = os.environ.get("DRY_RUN") != "0"
+PROD_WINDOW = 3600
 ACT_COOLDOWN = 15 * 60     # после действия — дать машине подняться, не дёргать снова
 NOTIFY_EVERY = 30 * 60     # про «всё ещё лежит» — не чаще раза в 30 минут
 
@@ -43,7 +42,7 @@ def probe() -> str:
     except urllib.error.HTTPError as e:
         return "up" if e.code < 500 else "app"
     except Exception as e:  # noqa: BLE001
-        log(f"сайт: {e}")
+        log(f"сайт: {type(e).__name__}")
     try:   # сайт молчит — а сама машина? (SSH-порт)
         with socket.create_connection((HOST, 22), timeout=10):
             return "app"
@@ -71,8 +70,8 @@ def ctl(action):
     if DRY:
         log(f"DRY_RUN: команда «{action}» не отправлена")
         return "не отправлено (проверка)"
-    r = aeza(f"/services/{os.environ['AEZA_SERVICE_ID']}/ctl", {"action": action, "force": action == "reboot"})
-    log(f"Aeza ctl {action}: {json.dumps(r, ensure_ascii=False)[:300]}")
+    aeza(f"/services/{os.environ['AEZA_SERVICE_ID']}/ctl", {"action": action, "force": action == "reboot"})
+    log(f"Aeza ctl {action}: запрос выполнен")
     return "отправлено"
 
 
@@ -83,50 +82,104 @@ def tg(text):
             urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/sendMessage",
                                                           data=body, headers={"Content-Type": "application/json"}), timeout=20)
         except Exception as e:  # noqa: BLE001
-            log(f"Telegram {chat}: {e}")
+            log(f"Telegram: {type(e).__name__}")
 
 
 def load():
     try:
-        return json.load(open(STATE))
-    except Exception:  # noqa: BLE001
-        return {}
+        with open(STATE, encoding="utf8") as f:
+            state = json.load(f)
+        if isinstance(state, dict) and all(isinstance(v, (float, int)) for v in state.values()):
+            return state
+    except (OSError, ValueError):
+        pass
+    # При потере истории не повторять потенциально уже выполненную команду.
+    return {"history_missing": True}
 
 
 def save(st):
-    json.dump(st, open(STATE, "w"))
+    with open(STATE + ".tmp", "w", encoding="utf8") as f:
+        json.dump(st, f)
+    os.replace(STATE + ".tmp", STATE)
 
 
 def ago(st, k):
     return time.time() - st.get(k, 0)
 
 
+def alert(st, message):
+    if ago(st, "prod_notified") > NOTIFY_EVERY:
+        tg("⚠️ Проверка Задачника. " + message)
+        st["prod_notified"] = time.time()
+    save(st)
+
+
+def healthy(st):
+    if st.get("down_since"):
+        mins = int((time.time() - st["down_since"]) // 60)
+        tg(f"✅ Задачник снова отвечает (с первого сбоя ~{mins} мин).")
+    # Краткое восстановление не должно снимать ограничение на повторный запуск.
+    save({k: st[k] for k in ("prod_acted", "prod_previous", "acted")
+          if k in st and ago(st, k) < PROD_WINDOW})
+
+
+def check_prod(st, prod):
+    st.setdefault("down_since", time.time())
+    current = prod.status()
+    log(f"prod: {current}")
+    if current != "STOPPED":
+        reason = ("Сайт недоступен, контейнер prod работает. Проверьте приложение и прокси."
+                  if current == "RUNNING" else "Сайт недоступен, статус prod неизвестен. Нужна ручная проверка.")
+        return alert(st, reason + " Перезапуска не было.")
+    if st.get("history_missing"):
+        return alert(st, "Нет истории действий. Автозапуск prod заблокирован до восстановления сайта.")
+    if (st.get("prod_attempted") or ago(st, "prod_acted") < ACT_COOLDOWN
+            or ago(st, "prod_previous") < PROD_WINDOW):
+        return alert(st, "Prod остановлен. Повторный запуск заблокирован, нужна ручная проверка.")
+
+    time.sleep(120)
+    site = probe()
+    if site == "up":
+        return healthy(st)
+    if site != "app" or prod.status() != "STOPPED":
+        return alert(st, "Повторная проверка не подтвердила сбой prod. Перезапуска не было.")
+    if DRY:
+        return
+    st.update(prod_attempted=True, prod_previous=st.get("prod_acted", 0), prod_acted=time.time())
+    st.pop("prod_notified", None)
+    save(st)
+    ok = prod.restart()
+    result = "Запрос на запуск передан." if ok else "Результат команды неизвестен."
+    tg(f"🔴 Prod дважды показал STOPPED. {result} Проверяю восстановление.")
+    time.sleep(60)
+    current = prod.status()
+    site = probe()
+    log(f"после команды: prod={current}, сайт={site}")
+    if current == "RUNNING" and site == "up":
+        return healthy(st)
+    return alert(st, f"Восстановление не подтверждено (prod={current}, сайт={site}). "
+                     "Нужна ручная проверка. Повторной команды не будет до восстановления сайта.")
+
+
 def main():
+    prod = ProdControl()
     st = load()
     first = probe()
     log(f"проверка: {first}{' (DRY_RUN)' if DRY else ''}")
     if DRY:
-        it = service()
-        tg(f"🛡 Сторож sbm-tools: проверка установки. Сайт: {first}. Aeza видит сервер «{it.get('name')}», "
-           f"статус «{it.get('status')}», задача у Aeza: {it.get('currentTask') or 'нет'}. Команды не отправлялись.")
+        status = prod.status()
+        log(f"Только проверка: prod={status}, сайт={first}. Команды восстановления отключены.")
+        return 0 if status == "RUNNING" and first == "up" else 1
     if first == "up":
-        if st.get("down_since"):
-            mins = int((time.time() - st["down_since"]) // 60)
-            tg(f"✅ sbm-tools снова отвечает (не отвечал ~{mins} мин).")
-        save({})
-        return
+        return healthy(st)
     if first == "app":
-        if ago(st, "notified") > NOTIFY_EVERY:
-            tg("⚠️ sbm-tools: машина жива, но задачник не отвечает (ошибка 5xx или сайт молчит при живом SSH). "
-               "Машину не трогаю — нужна проверка служб.")
-            st["notified"] = time.time()
-        save(st)
-        return
+        return check_prod(st, prod)
     time.sleep(120)
-    if probe() != "down":
-        log("второй проверкой ожил — ничего не делаю")
-        save(st)
-        return
+    second = probe()
+    if second == "up":
+        return healthy(st)
+    if second == "app":
+        return check_prod(st, prod)
     st.setdefault("down_since", time.time() - 120)
     if ago(st, "acted") < ACT_COOLDOWN:
         log("недавно уже действовал — жду")
@@ -135,7 +188,7 @@ def main():
     try:
         it = service()
     except Exception as e:  # noqa: BLE001
-        tg(f"🔴 sbm-tools не отвечает, и API Aeza недоступен: {e}. Нужна ручная проверка в панели.")
+        tg(f"🔴 sbm-tools не отвечает, и API Aeza недоступен: {type(e).__name__}. Нужна ручная проверка в панели.")
         st["notified"] = st["acted"] = time.time()
         save(st)
         return
@@ -146,25 +199,39 @@ def main():
             st["notified"] = time.time()
         save(st)
         return
-    r = ctl("resume")
+    try:
+        r = ctl("resume")
+    except (OSError, ValueError, KeyError):
+        st["acted"] = time.time()
+        save(st)
+        tg("🔴 Aeza не подтвердила команду resume. Проверьте состояние прокси в панели.")
+        return
     tg(f"🔴 sbm-tools не отвечает 2+ минуты. Команда включения (resume) {r}. Проверю через 4 минуты.")
     st["acted"] = st["notified"] = time.time()
     save(st)
     time.sleep(240)
-    if probe() == "up":
-        tg("✅ sbm-tools поднялся после включения.")
-        save({})
+    site = probe()
+    if site == "up":
+        return healthy(st)
+    if site == "app":
+        return check_prod(st, prod)
+    try:
+        r = ctl("reboot")
+    except (OSError, ValueError, KeyError):
+        st["acted"] = time.time()
+        save(st)
+        tg("🔴 Aeza не подтвердила команду reboot. Проверьте состояние прокси в панели.")
         return
-    r = ctl("reboot")
     tg(f"🔴 sbm-tools всё ещё молчит после включения. Принудительная перезагрузка (reboot) {r}.")
     st["acted"] = st["notified"] = time.time()
     save(st)
     time.sleep(240)
     res = probe()
-    tg("✅ sbm-tools поднялся после перезагрузки." if res == "up" else
-       f"🔴 sbm-tools не поднялся и после перезагрузки (проверка: {res}). Дальше — поддержка Aeza; сторож повторит не раньше чем через 15 минут.")
     if res == "up":
-        save({})
+        return healthy(st)
+    if res == "app":
+        return check_prod(st, prod)
+    tg("🔴 Aeza не отвечает после перезагрузки. Нужна проверка в панели Aeza.")
 
 
 if __name__ == "__main__":
