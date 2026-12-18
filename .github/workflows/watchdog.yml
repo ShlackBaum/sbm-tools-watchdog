@@ -32,7 +32,7 @@ jobs:
       - name: Проверка и восстановление
         env:
           PRAHOV_CTL_KEY: ${{ secrets.PRAHOV_CTL_KEY }}
-          PRAHOV_CTL_HOST: ${{ vars.PRAHOV_CTL_HOST }}
+          PRAHOV_CTL_HOST: ${{ secrets.PRAHOV_CTL_HOST }}
           AEZA_API_KEY: ${{ secrets.AEZA_API_KEY }}
           AEZA_SERVICE_ID: ${{ secrets.AEZA_SERVICE_ID }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}

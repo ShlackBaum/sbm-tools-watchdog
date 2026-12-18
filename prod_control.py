@@ -68,4 +68,5 @@ class ProdControl:
         return as_status(connect(self._secret, self._host, "status") or "")
 
     def restart(self):
-        return connect(self._secret, self._host, "restart prod") is not None
+        reply = connect(self._secret, self._host, "restart prod")
+        return reply is not None and "not allowed" not in reply.lower()

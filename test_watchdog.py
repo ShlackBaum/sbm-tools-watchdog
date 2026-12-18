@@ -48,6 +48,11 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(c.status(), "RUNNING")
         self.assertTrue(c.restart())
         self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["status", "restart prod"])
+        run.side_effect = None
+        run.return_value = Mock(returncode=0, stdout=b"Command is not allowed\n")
+        self.assertFalse(c.restart())
+        run.return_value = Mock(returncode=64, stdout=b"")
+        self.assertFalse(c.restart())
         run.side_effect = subprocess.TimeoutExpired("ssh", 45)
         self.assertEqual(c.status(), "UNKNOWN")
         for call in run.call_args_list:
@@ -58,6 +63,19 @@ class ControlTests(unittest.TestCase):
     @patch("urllib.request.urlopen", side_effect=HTTPError(w.URL, 502, "gateway", {}, None))
     def test_502(self, *_):
         self.assertEqual(w.probe(), "app")
+
+    @patch("urllib.request.urlopen", side_effect=TimeoutError)
+    @patch("socket.create_connection", side_effect=TimeoutError)
+    @patch("socket.getaddrinfo")
+    def test_timeout_only_targets_aeza_while_proxy_in_use(self, dns, tcp, _):
+        proxy = (0, 0, 0, "", (w.HOST, 443))
+        direct = (0, 0, 0, "", ("192.0.2.2", 443))
+        dns.side_effect = [[direct], [direct, proxy], OSError(), [proxy]]
+        for _ in range(3):
+            self.assertEqual(w.probe(), "app")
+        tcp.assert_not_called()
+        self.assertEqual(w.probe(), "down")
+        tcp.assert_called_once_with((w.HOST, 22), timeout=10)
 
 
 class WatchdogTests(unittest.TestCase):
@@ -150,6 +168,8 @@ class WatchdogTests(unittest.TestCase):
 
     def test_missing_history(self):
         self.state = {"history_missing": True}
+        self.simulate(["down", "down"], [])
+        w.ctl.assert_not_called()
         self.simulate(["app"], ["STOPPED"])
         self.prod.restart.assert_not_called()
         self.simulate(["up"], [])

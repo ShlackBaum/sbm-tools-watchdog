@@ -1,7 +1,7 @@
-"""Проверка сайта за прокси Aeza и восстановление остановленного prod.
+"""Проверка сайта и восстановление остановленного prod.
 
-Сайт недоступен, но прокси отвечает — дважды сверяем состояние prod по SSH.
-Не отвечает и сам прокси — действует отдельная ветка управления Aeza.
+При сбое сайта запуск prod возможен после двух подтверждений STOPPED по SSH.
+Управление Aeza допустимо только пока домен однозначно ведёт на старый прокси.
 Ручная проверка без побочных эффектов. В кэше только время и отметки действий.
 """
 import json
@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 
 from prod_control import ProdControl
@@ -34,8 +35,16 @@ def log(msg):
     print(f"{now():%Y-%m-%d %H:%M:%S%z} {msg}", flush=True)
 
 
+def via_aeza():
+    try:
+        addresses = socket.getaddrinfo(urlsplit(URL).hostname, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    return {row[4][0] for row in addresses} == {HOST}
+
+
 def probe() -> str:
-    """up — отвечает; app — машина жива, приложение отдаёт 5xx; down — нет соединения/таймаут."""
+    """up — сайт отвечает, app — проверить prod, down — недоступен используемый прокси."""
     try:
         with urllib.request.urlopen(urllib.request.Request(URL, headers={"User-Agent": "sbm-watchdog"}), timeout=20) as r:
             return "up" if r.status < 500 else "app"
@@ -43,7 +52,9 @@ def probe() -> str:
         return "up" if e.code < 500 else "app"
     except Exception as e:  # noqa: BLE001
         log(f"сайт: {type(e).__name__}")
-    try:   # сайт молчит — а сама машина? (SSH-порт)
+    if not via_aeza():
+        return "app"
+    try:
         with socket.create_connection((HOST, 22), timeout=10):
             return "app"
     except Exception:  # noqa: BLE001
@@ -149,7 +160,7 @@ def check_prod(st, prod):
     st.pop("prod_notified", None)
     save(st)
     ok = prod.restart()
-    result = "Запрос на запуск передан." if ok else "Результат команды неизвестен."
+    result = "Команда завершилась с кодом 0." if ok else "Выполнение команды не подтверждено."
     tg(f"🔴 Prod дважды показал STOPPED. {result} Проверяю восстановление.")
     time.sleep(60)
     current = prod.status()
@@ -181,6 +192,8 @@ def main():
     if second == "app":
         return check_prod(st, prod)
     st.setdefault("down_since", time.time() - 120)
+    if st.get("history_missing"):
+        return alert(st, "Прокси Aeza недоступен, история действий утеряна. Нужна ручная проверка.")
     if ago(st, "acted") < ACT_COOLDOWN:
         log("недавно уже действовал — жду")
         save(st)
