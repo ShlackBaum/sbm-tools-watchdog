@@ -1,24 +1,19 @@
 """Проверка сайта и восстановление остановленного prod.
 
 При сбое сайта запуск prod возможен после двух подтверждений STOPPED по SSH.
-Управление Aeza допустимо только пока домен однозначно ведёт на старый прокси.
 Ручная проверка без побочных эффектов. В кэше только время и отметки действий.
 """
 import json
 import os
-import socket
 import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 
 from prod_control import ProdControl
 
 URL = "https://team.hardcore-seo.ru/tasks/login"
-HOST = "77.73.131.2"
-AEZA = "https://my.aeza.net/api"
 TZ = timezone(timedelta(hours=4))   # Ереван
 STATE = "state.json"
 DRY = os.environ.get("DRY_RUN") != "0"
@@ -35,55 +30,16 @@ def log(msg):
     print(f"{now():%Y-%m-%d %H:%M:%S%z} {msg}", flush=True)
 
 
-def via_aeza():
-    try:
-        addresses = socket.getaddrinfo(urlsplit(URL).hostname, 443, type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    return {row[4][0] for row in addresses} == {HOST}
-
-
 def probe() -> str:
-    """up — сайт отвечает, app — проверить prod, down — недоступен используемый прокси."""
+    """up — открывается вход team, app — нужно проверить состояние prod."""
     try:
         with urllib.request.urlopen(urllib.request.Request(URL, headers={"User-Agent": "sbm-watchdog"}), timeout=20) as r:
-            return "up" if r.status < 500 else "app"
+            return "up" if r.status == 200 and r.geturl() == URL else "app"
     except urllib.error.HTTPError as e:
-        return "up" if e.code < 500 else "app"
+        log(f"сайт: HTTP {e.code}")
     except Exception as e:  # noqa: BLE001
         log(f"сайт: {type(e).__name__}")
-    if not via_aeza():
-        return "app"
-    try:
-        with socket.create_connection((HOST, 22), timeout=10):
-            return "app"
-    except Exception:  # noqa: BLE001
-        return "down"
-
-
-def aeza(path, body=None):
-    req = urllib.request.Request(AEZA + path, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"X-API-KEY": os.environ["AEZA_API_KEY"], "Content-Type": "application/json",
-                                          "User-Agent": "sbm-watchdog"}, method="POST" if body is not None else "GET")
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read() or b"{}")
-
-
-def service():
-    d = aeza(f"/services/{os.environ['AEZA_SERVICE_ID']}")
-    it = d.get("data", d)
-    if isinstance(it, dict) and "items" in it:
-        it = it["items"][0]
-    return it
-
-
-def ctl(action):
-    if DRY:
-        log(f"DRY_RUN: команда «{action}» не отправлена")
-        return "не отправлено (проверка)"
-    aeza(f"/services/{os.environ['AEZA_SERVICE_ID']}/ctl", {"action": action, "force": action == "reboot"})
-    log(f"Aeza ctl {action}: запрос выполнен")
-    return "отправлено"
+    return "app"
 
 
 def tg(text):
@@ -130,7 +86,7 @@ def healthy(st):
         mins = int((time.time() - st["down_since"]) // 60)
         tg(f"✅ Задачник снова отвечает (с первого сбоя ~{mins} мин).")
     # Краткое восстановление не должно снимать ограничение на повторный запуск.
-    save({k: st[k] for k in ("prod_acted", "prod_previous", "acted")
+    save({k: st[k] for k in ("prod_acted", "prod_previous")
           if k in st and ago(st, k) < PROD_WINDOW})
 
 
@@ -183,68 +139,7 @@ def main():
         return 0 if status == "RUNNING" and first == "up" else 1
     if first == "up":
         return healthy(st)
-    if first == "app":
-        return check_prod(st, prod)
-    time.sleep(120)
-    second = probe()
-    if second == "up":
-        return healthy(st)
-    if second == "app":
-        return check_prod(st, prod)
-    st.setdefault("down_since", time.time() - 120)
-    if st.get("history_missing"):
-        return alert(st, "Прокси Aeza недоступен, история действий утеряна. Нужна ручная проверка.")
-    if ago(st, "acted") < ACT_COOLDOWN:
-        log("недавно уже действовал — жду")
-        save(st)
-        return
-    try:
-        it = service()
-    except Exception as e:  # noqa: BLE001
-        tg(f"🔴 sbm-tools не отвечает, и API Aeza недоступен: {type(e).__name__}. Нужна ручная проверка в панели.")
-        st["notified"] = st["acted"] = time.time()
-        save(st)
-        return
-    if it.get("currentTask"):
-        log(f"у Aeza идёт задача: {it.get('currentTask')}")
-        if ago(st, "notified") > NOTIFY_EVERY:
-            tg(f"🔴 sbm-tools не отвечает; у Aeza идёт задача по серверу ({it.get('currentTask')}) — жду её окончания.")
-            st["notified"] = time.time()
-        save(st)
-        return
-    try:
-        r = ctl("resume")
-    except (OSError, ValueError, KeyError):
-        st["acted"] = time.time()
-        save(st)
-        tg("🔴 Aeza не подтвердила команду resume. Проверьте состояние прокси в панели.")
-        return
-    tg(f"🔴 sbm-tools не отвечает 2+ минуты. Команда включения (resume) {r}. Проверю через 4 минуты.")
-    st["acted"] = st["notified"] = time.time()
-    save(st)
-    time.sleep(240)
-    site = probe()
-    if site == "up":
-        return healthy(st)
-    if site == "app":
-        return check_prod(st, prod)
-    try:
-        r = ctl("reboot")
-    except (OSError, ValueError, KeyError):
-        st["acted"] = time.time()
-        save(st)
-        tg("🔴 Aeza не подтвердила команду reboot. Проверьте состояние прокси в панели.")
-        return
-    tg(f"🔴 sbm-tools всё ещё молчит после включения. Принудительная перезагрузка (reboot) {r}.")
-    st["acted"] = st["notified"] = time.time()
-    save(st)
-    time.sleep(240)
-    res = probe()
-    if res == "up":
-        return healthy(st)
-    if res == "app":
-        return check_prod(st, prod)
-    tg("🔴 Aeza не отвечает после перезагрузки. Нужна проверка в панели Aeza.")
+    return check_prod(st, prod)
 
 
 if __name__ == "__main__":

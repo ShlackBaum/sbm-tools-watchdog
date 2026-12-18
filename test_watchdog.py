@@ -62,6 +62,7 @@ class ControlTests(unittest.TestCase):
     @patch("urllib.request.urlopen")
     def test_direct_team_login(self, open_url):
         open_url.return_value.__enter__.return_value.status = 200
+        open_url.return_value.__enter__.return_value.geturl.return_value = w.URL
         self.assertEqual(w.probe(), "up")
         request = open_url.call_args.args[0]
         self.assertEqual(request.full_url, "https://team.hardcore-seo.ru/tasks/login")
@@ -72,18 +73,18 @@ class ControlTests(unittest.TestCase):
     def test_502(self, *_):
         self.assertEqual(w.probe(), "app")
 
-    @patch("urllib.request.urlopen", side_effect=TimeoutError)
-    @patch("socket.create_connection", side_effect=TimeoutError)
-    @patch("socket.getaddrinfo")
-    def test_timeout_only_targets_aeza_while_proxy_in_use(self, dns, tcp, _):
-        proxy = (0, 0, 0, "", (w.HOST, 443))
-        direct = (0, 0, 0, "", ("192.0.2.2", 443))
-        dns.side_effect = [[direct], [direct, proxy], OSError(), [proxy]]
-        for _ in range(3):
-            self.assertEqual(w.probe(), "app")
-        tcp.assert_not_called()
-        self.assertEqual(w.probe(), "down")
-        tcp.assert_called_once_with((w.HOST, 22), timeout=10)
+    @patch("socket.create_connection", side_effect=AssertionError)
+    def test_failure_uses_only_prod(self, _):
+        for error in (TimeoutError(), HTTPError(w.URL, 403, "denied", {}, None)):
+            with patch("urllib.request.urlopen", side_effect=error):
+                self.assertEqual(w.probe(), "app")
+
+    @patch("urllib.request.urlopen")
+    def test_unexpected_redirect(self, get):
+        response = get.return_value.__enter__.return_value
+        response.status = 200
+        response.geturl.return_value = "https://example.org/"
+        self.assertEqual(w.probe(), "app")
 
 
 class WatchdogTests(unittest.TestCase):
@@ -93,7 +94,7 @@ class WatchdogTests(unittest.TestCase):
         for name, obj in dict(load=Mock(side_effect=lambda: self.state.copy()),
                               save=Mock(side_effect=lambda d: setattr(self, "state", d.copy())),
                               DRY=False, ProdControl=Mock(return_value=self.prod), probe=Mock(),
-                              service=Mock(return_value={}), ctl=Mock(), tg=Mock(), log=Mock()).items():
+                              tg=Mock(), log=Mock()).items():
             self.enterContext(patch.object(w, name, obj))
         self.enterContext(patch("time.sleep"))
         self.enterContext(patch("urllib.request.urlopen", side_effect=AssertionError))
@@ -107,16 +108,14 @@ class WatchdogTests(unittest.TestCase):
     def test_healthy(self):
         self.simulate(["up"], [])
         self.prod.restart.assert_not_called()
-        w.ctl.assert_not_called()
         w.tg.assert_not_called()
 
     def test_manual_check(self):
         with patch.object(w, "DRY", True):
             self.assertEqual(self.simulate(["up"], ["RUNNING"]), 0)
             self.assertEqual(self.simulate(["app"], ["STOPPED"]), 1)
-            self.assertEqual(self.simulate(["down"], ["UNKNOWN"]), 1)
+            self.assertEqual(self.simulate(["app"], ["UNKNOWN"]), 1)
         self.prod.restart.assert_not_called()
-        w.ctl.assert_not_called()
         w.save.assert_not_called()
         w.tg.assert_not_called()
 
@@ -125,13 +124,11 @@ class WatchdogTests(unittest.TestCase):
             (["app"], ["RUNNING"]), (["app"], ["UNKNOWN"]),
             (["app", "app"], ["STOPPED", "RUNNING"]),
             (["app", "app"], ["STOPPED", "UNKNOWN"]),
-            (["app", "up"], ["STOPPED"]), (["app", "down"], ["STOPPED"]),
-            (["down", "app"], ["RUNNING"]),
+            (["app", "up"], ["STOPPED"]),
         ]:
             self.state = {}
             self.simulate(sites, states)
             self.prod.restart.assert_not_called()
-            w.ctl.assert_not_called()
 
     def test_success_then_cooldown(self):
         self.simulate(["app", "app", "up"], ["STOPPED", "STOPPED", "RUNNING"])
@@ -139,7 +136,6 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn("prod_acted", self.state)
         self.simulate(["app"], ["STOPPED"])
         self.prod.restart.assert_called_once_with()
-        w.ctl.assert_not_called()
         w.time.sleep.assert_any_call(120)
 
     def test_lost_reply_and_still_down(self):
@@ -149,18 +145,6 @@ class WatchdogTests(unittest.TestCase):
         self.state["prod_acted"] = 1
         self.simulate(["app"], ["STOPPED"])
         self.prod.restart.assert_called_once_with()
-        w.ctl.assert_not_called()
-
-    def test_proxy_restored(self):
-        self.simulate(["down", "down", "app"], ["RUNNING"])
-        w.ctl.assert_called_once_with("resume")
-        self.prod.restart.assert_not_called()
-
-    def test_proxy_down(self):
-        self.simulate(["down"] * 4, [])
-        self.assertEqual([call.args[0] for call in w.ctl.call_args_list], ["resume", "reboot"])
-        self.prod.restart.assert_not_called()
-
 
     def test_hourly_limit(self):
         with patch("time.time", return_value=100000) as clock:
@@ -176,16 +160,7 @@ class WatchdogTests(unittest.TestCase):
 
     def test_missing_history(self):
         self.state = {"history_missing": True}
-        self.simulate(["down", "down"], [])
-        w.ctl.assert_not_called()
         self.simulate(["app"], ["STOPPED"])
         self.prod.restart.assert_not_called()
         self.simulate(["up"], [])
         self.assertNotIn("history_missing", self.state)
-
-    def test_proxy_timeout(self):
-        w.ctl.side_effect = TimeoutError
-        self.simulate(["down", "down"], [])
-        self.prod.restart.assert_not_called()
-        w.tg.assert_called_once()
-        self.assertIn("acted", self.state)
