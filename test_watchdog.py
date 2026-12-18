@@ -59,6 +59,14 @@ class ControlTests(unittest.TestCase):
             args = call.args[0]
             self.assertFalse(Path(args[args.index("-i") + 1]).parent.exists())
 
+    @patch("urllib.request.urlopen")
+    def test_direct_team_login(self, open_url):
+        open_url.return_value.__enter__.return_value.status = 200
+        self.assertEqual(w.probe(), "up")
+        request = open_url.call_args.args[0]
+        self.assertEqual(request.full_url, "https://team.hardcore-seo.ru/tasks/login")
+        self.assertEqual(request.get_method(), "GET")
+
     @patch("socket.create_connection", side_effect=AssertionError)
     @patch("urllib.request.urlopen", side_effect=HTTPError(w.URL, 502, "gateway", {}, None))
     def test_502(self, *_):

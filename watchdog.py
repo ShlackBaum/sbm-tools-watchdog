@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 from prod_control import ProdControl
 
-URL = "https://prahov.ru/tasks/login"
+URL = "https://team.hardcore-seo.ru/tasks/login"
 HOST = "77.73.131.2"
 AEZA = "https://my.aeza.net/api"
 TZ = timezone(timedelta(hours=4))   # Ереван
